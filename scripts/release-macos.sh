@@ -21,6 +21,9 @@ export PATH="$TC/bin:$PATH" RUSTC="$TC/bin/rustc"
 # Its own build folder: rustup's and Homebrew's compilers must not share proc-macro builds.
 export CARGO_TARGET_DIR="$HERE/target.noindex/xmac"
 
+# Never publish this Mac's folder paths (user name, folder layout): Rust records source paths for error messages.
+export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$HOME=/build"
+
 cd "$HERE/app"
 npx tauri build --target universal-apple-darwin --bundles app
 APP="$CARGO_TARGET_DIR/universal-apple-darwin/release/bundle/macos/BHCapture.app"
@@ -30,6 +33,14 @@ EXEC=$(/usr/libexec/PlistBuddy -c 'Print CFBundleExecutable' "$APP/Contents/Info
 ARCHS=$(/usr/bin/lipo -archs "$APP/Contents/MacOS/$EXEC")
 case " $ARCHS " in *" arm64 "*) ;; *) echo "not universal ($ARCHS)" >&2; exit 1 ;; esac
 case " $ARCHS " in *" x86_64 "*) ;; *) echo "not universal ($ARCHS)" >&2; exit 1 ;; esac
+
+# Release gate: nothing in the bundle may carry this Mac's home folder or user name.
+LEAKS=$(/usr/bin/grep -rlaF -e "$HOME" -e "/Users/$(/usr/bin/id -un)/" "$APP" || true)
+if [ -n "$LEAKS" ]; then
+  echo "refusing to package: these files contain $HOME:" >&2
+  echo "$LEAKS" >&2
+  exit 1
+fi
 
 codesign --force --deep --sign "$IDENTITY" --identifier "$BUNDLE_ID" --timestamp=none "$APP"
 # The requirement must name the certificate, never a cdhash (an ad-hoc signature).
