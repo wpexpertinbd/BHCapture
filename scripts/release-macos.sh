@@ -24,10 +24,17 @@ export CARGO_TARGET_DIR="$HERE/target.noindex/xmac"
 # Never publish this Mac's folder paths (user name, folder layout): Rust records source paths for error messages.
 export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$HOME=/build"
 
+# The copyright text carries the year of the build, in UTC like the Windows and Linux builds (release.yml).
+COPYRIGHT="Copyright (c) $(/bin/date -u +%Y) BiswasHost"
+mkdir -p "$HERE/target.noindex"
+printf '{"bundle":{"copyright":"%s"}}\n' "$COPYRIGHT" > "$HERE/target.noindex/copyright.json"
+
 cd "$HERE/app"
-npx tauri build --target universal-apple-darwin --bundles app
+npx tauri build --target universal-apple-darwin --bundles app --config "$HERE/target.noindex/copyright.json"
 APP="$CARGO_TARGET_DIR/universal-apple-darwin/release/bundle/macos/BHCapture.app"
 [ -d "$APP" ] || { echo "no app bundle at $APP" >&2; exit 1; }
+GOT=$(/usr/libexec/PlistBuddy -c 'Print NSHumanReadableCopyright' "$APP/Contents/Info.plist")
+[ "$GOT" = "$COPYRIGHT" ] || { echo "wrong copyright text in the app: $GOT" >&2; exit 1; }
 
 EXEC=$(/usr/libexec/PlistBuddy -c 'Print CFBundleExecutable' "$APP/Contents/Info.plist")
 ARCHS=$(/usr/bin/lipo -archs "$APP/Contents/MacOS/$EXEC")

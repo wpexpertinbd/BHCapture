@@ -72,9 +72,14 @@ jobs:
             librsvg2-dev patchelf build-essential libxdo-dev libssl-dev libopus-dev libpulse-dev libclang-dev rpm
       - run: npm ci
         working-directory: app
+      # The copyright text carries the year of the build, like the macOS build (scripts/release-macos.sh).
       - name: Build
         working-directory: app
-        run: npx tauri build ${{ matrix.args }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          printf '{"bundle":{"copyright":"Copyright (c) %s BiswasHost"}}\n' "$(date -u +%Y)" > copyright.json
+          npx tauri build ${{ matrix.args }} --config copyright.json
       - name: Attach installers to the draft release
         shell: bash
         env:
