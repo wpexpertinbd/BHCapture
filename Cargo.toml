@@ -11,7 +11,7 @@ members = [
 version = "1.1.8"
 edition = "2021"
 license = "MIT"
-authors = ["Benjamin Biswas (BiswasHost)"]
+authors = ["BiswasHost"]
 
 [profile.release]
 # Small downloads (decision 25), measured: see docs/PHASE4-NOTES.md.

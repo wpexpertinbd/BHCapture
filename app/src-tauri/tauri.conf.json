@@ -38,7 +38,7 @@
       "minimumSystemVersion": "14.0"
     },
     "publisher": "BiswasHost",
-    "copyright": "Copyright (c) 2026 Benjamin Biswas (BiswasHost)",
+    "copyright": "Copyright (c) 2026 BiswasHost",
     "category": "Utility",
     "shortDescription": "Screenshot and screen recorder",
     "longDescription": "Select any area, annotate it, record it with system sound and a noise-filtered microphone, and save it as an image, MP4 or GIF.",
