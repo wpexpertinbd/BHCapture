@@ -20,19 +20,21 @@ static NSArray<AVCaptureDevice *> *all_cameras(void) {
 }
 
 int32_t bhc_cam_list(char *out, int32_t cap) {
-    NSMutableString *s = [NSMutableString string];
-    NSArray *devs = all_cameras();
-    for (AVCaptureDevice *d in devs) {
-        NSString *name = [d.localizedName stringByReplacingOccurrencesOfString:@"\t" withString:@" "];
-        name = [name stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
-        [s appendFormat:@"%@\t%@\n", d.uniqueID, name];
+    @autoreleasepool {
+        NSMutableString *s = [NSMutableString string];
+        NSArray *devs = all_cameras();
+        for (AVCaptureDevice *d in devs) {
+            NSString *name = [d.localizedName stringByReplacingOccurrencesOfString:@"\t" withString:@" "];
+            name = [name stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
+            [s appendFormat:@"%@\t%@\n", d.uniqueID, name];
+        }
+        if (out && cap > 0) {
+            const char *u = s.UTF8String;
+            strncpy(out, u, (size_t)cap - 1);
+            out[cap - 1] = 0;
+        }
+        return (int32_t)devs.count;
     }
-    if (out && cap > 0) {
-        const char *u = s.UTF8String;
-        strncpy(out, u, (size_t)cap - 1);
-        out[cap - 1] = 0;
-    }
-    return (int32_t)devs.count;
 }
 
 int32_t bhc_cam_permission(void) {

@@ -34,6 +34,10 @@ ARCHS=$(/usr/bin/lipo -archs "$APP/Contents/MacOS/$EXEC")
 case " $ARCHS " in *" arm64 "*) ;; *) echo "not universal ($ARCHS)" >&2; exit 1 ;; esac
 case " $ARCHS " in *" x86_64 "*) ;; *) echo "not universal ($ARCHS)" >&2; exit 1 ;; esac
 
+# Strip with Apple's tool: rustup 1.98's own strip step (rust-objcopy) cannot load its libLLVM here, and the
+# build only warns, leaving symbols and build-folder paths in. Harmless when rustc did strip. Signed below.
+/usr/bin/strip "$APP/Contents/MacOS/$EXEC"
+
 # Release gate: nothing in the bundle may carry this Mac's home folder or user name.
 LEAKS=$(/usr/bin/grep -rlaF -e "$HOME" -e "/Users/$(/usr/bin/id -un)/" "$APP" || true)
 if [ -n "$LEAKS" ]; then

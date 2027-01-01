@@ -416,7 +416,7 @@ fn open_home(app: &tauri::AppHandle) -> Result<(), String> {
 /// The start window goes away once it has handed over to a capture or an editor.
 fn close_home(app: &tauri::AppHandle) {
     if let Some(w) = app.get_webview_window(HOME_WINDOW) {
-        let _ = w.destroy();
+        let _ = destroy_window(&w);
         sync_dock(app, Some(HOME_WINDOW));
     }
 }
@@ -488,8 +488,11 @@ async fn home_open_file(app: tauri::AppHandle, state: tauri::State<'_, Arc<AppSt
     let mut d = app.dialog().file().set_title("Open an image to edit").set_directory(&dir);
     let exts: Vec<&str> = ALL_FORMATS.iter().flat_map(|f| f.extensions().iter().copied()).collect();
     d = d.add_filter("Images", &exts);
-    if let Some(w) = app.get_webview_window(HOME_WINDOW) { d = d.set_parent(&w); }
-    let Some(picked) = d.blocking_pick_file() else { return Ok(()) };
+    let parent = app.get_webview_window(HOME_WINDOW).and_then(|w| DialogParent::new(&w));
+    if let Some(p) = &parent { d = d.set_parent(p.window()); }
+    let picked = d.blocking_pick_file();
+    drop(parent);
+    let Some(picked) = picked else { return Ok(()) };
     let path = picked.into_path().map_err(|e| e.to_string())?;
     open_image(&app, state.inner(), path, false).await
 }
@@ -743,6 +746,79 @@ fn native_handle(w: &tauri::WebviewWindow) -> Option<*mut std::ffi::c_void> {
     { let _ = w; None }
 }
 
+/// Closed windows whose `Destroyed` event has not arrived yet: (label, native window). Each keeps its
+/// address reserved until then, so a window built meanwhile cannot be mistaken for it (see
+/// `platform::hold_window`). Main thread only.
+static CLOSING: Mutex<Vec<(String, usize)>> = Mutex::new(Vec::new());
+
+/// Hold a window that is about to close. Asking twice for the same window holds it once.
+fn hold_closing(label: &str, handle: *mut std::ffi::c_void) {
+    let mut closing = CLOSING.lock().unwrap();
+    if closing.iter().any(|(_, p)| *p == handle as usize) { return; }
+    unsafe { platform::hold_window(handle); }
+    closing.push((label.to_string(), handle as usize));
+}
+
+/// The window's `Destroyed` event is here: let go of it.
+fn release_closed(label: &str) {
+    let held = {
+        let mut closing = CLOSING.lock().unwrap();
+        closing.iter().position(|(l, _)| l == label).map(|i| closing.remove(i).1)
+    };
+    if let Some(p) = held { unsafe { platform::unhold_window(p as *mut std::ffi::c_void); } }
+}
+
+/// Close a window without asking. Every `destroy()` in the app goes through here. Main thread.
+pub(crate) fn destroy_window(w: &tauri::WebviewWindow) -> tauri::Result<()> {
+    if let Some(p) = native_handle(w) { hold_closing(w.label(), p); }
+    w.destroy()
+}
+
+/// A window that a file dialog is attached to. The dialog library keeps only a raw pointer to the
+/// window's view until the main thread opens the dialog, so the window closing in between would leave
+/// that pointer dangling. This keeps window and view alive; drop it once the dialog has answered.
+pub(crate) struct DialogParent { window: tauri::WebviewWindow, held: Vec<usize> }
+
+impl DialogParent {
+    /// `None` if the window is already closed: show the dialog on its own then. Call it from a worker
+    /// thread (every file dialog runs on one); the pointers are taken and held on the main thread,
+    /// where windows close, so nothing can go away in between.
+    pub(crate) fn new(window: &tauri::WebviewWindow) -> Option<Self> {
+        #[cfg(target_os = "macos")]
+        {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let w = window.clone();
+            window.run_on_main_thread(move || {
+                let held = match (w.ns_window(), w.ns_view()) {
+                    (Ok(win), Ok(view)) => {
+                        for p in [win, view] { unsafe { platform::hold_window(p); } }
+                        // Built here, so the holds are let go even if nobody is waiting any more.
+                        Some(DialogParent { window: w, held: vec![win as usize, view as usize] })
+                    }
+                    _ => None,
+                };
+                let _ = tx.send(held);
+            }).ok()?;
+            rx.recv().ok().flatten()
+        }
+        #[cfg(not(target_os = "macos"))]
+        { Some(DialogParent { window: window.clone(), held: Vec::new() }) }
+    }
+
+    pub(crate) fn window(&self) -> &tauri::WebviewWindow { &self.window }
+}
+
+impl Drop for DialogParent {
+    fn drop(&mut self) {
+        let held = std::mem::take(&mut self.held);
+        if held.is_empty() { return; }
+        // A window may only be freed on the main thread.
+        let _ = self.window.run_on_main_thread(move || {
+            for p in held { unsafe { platform::unhold_window(p as *mut std::ffi::c_void); } }
+        });
+    }
+}
+
 /// Push settings that the capture backend owns into it.
 fn apply_settings(state: &AppState) {
     let s = state.settings.lock().unwrap();
@@ -920,7 +996,9 @@ fn choose_save_path(app: &tauri::AppHandle, state: &AppState, width: u32, height
         for f in ALL_FORMATS.iter().filter(|f| **f != format) {
             d = d.add_filter(f.label(), f.extensions());
         }
-        if let Some(w) = parent { d = d.set_parent(w); }
+        // Held until this block ends, i.e. until the dialog has answered.
+        let parent = parent.and_then(DialogParent::new);
+        if let Some(p) = &parent { d = d.set_parent(p.window()); }
         match d.blocking_save_file().map(|p| p.into_path()) {
             Some(Ok(mut p)) => {
                 let chosen = match ImageFormat::from_path(&p) {
@@ -1091,9 +1169,12 @@ fn decode_png_rgba(png: &[u8]) -> Result<(Vec<u8>, u32, u32), String> {
 }
 
 fn rgba_to_clipboard(rgba: Vec<u8>, w: u32, h: u32) -> Result<(), String> {
-    arboard::Clipboard::new().map_err(|e| e.to_string())?
-        .set_image(arboard::ImageData { width: w as usize, height: h as usize, bytes: std::borrow::Cow::Owned(rgba) })
-        .map_err(|e| e.to_string())
+    // Runs on a worker thread that never ends: without the pool each copy stayed in memory for good.
+    platform::with_pool(|| {
+        arboard::Clipboard::new().map_err(|e| e.to_string())?
+            .set_image(arboard::ImageData { width: w as usize, height: h as usize, bytes: std::borrow::Cow::Owned(rgba) })
+            .map_err(|e| e.to_string())
+    })
 }
 
 /// Save the EDITED capture. The body is a lossless PNG the editor rendered; headers say
@@ -1192,7 +1273,7 @@ async fn editor_copy(request: tauri::ipc::Request<'_>) -> Result<(), String> {
 fn editor_close(window: tauri::WebviewWindow, state: tauri::State<Arc<AppState>>) -> Result<(), String> {
     let id = editor_id_of(window.label())?;
     state.editors.lock().unwrap().remove(&id);
-    window.destroy().map_err(|e| e.to_string())
+    destroy_window(&window).map_err(|e| e.to_string())
 }
 
 
@@ -1608,7 +1689,7 @@ fn sync_overlays(app: &tauri::AppHandle, state: &Arc<AppState>) -> tauri::Result
             println!("[display] removing {label}: its display is gone");
             // Undo the panel conversion first, or WebKit's teardown throws and the app aborts.
             if let Some(p) = native_handle(&w) { unsafe { platform::release_tool_window(p); } }
-            let _ = w.destroy();
+            let _ = destroy_window(&w);
         }
     }
 
@@ -1811,7 +1892,13 @@ fn main() {
                     api.prevent_close();
                     let _ = window.emit_to(window.label(), "editor-close-requested", ());
                 }
+                // Any other window closes straight away (Settings, the start window).
+                #[cfg(target_os = "macos")]
+                tauri::WindowEvent::CloseRequested { .. } => {
+                    if let Ok(p) = window.ns_window() { hold_closing(window.label(), p); }
+                }
                 tauri::WindowEvent::Destroyed => {
+                    release_closed(window.label());
                     // Settings suspends the shortcuts while a shortcut field is listening; closing it
                     // mid-listen must not leave them off until the next launch.
                     if window.label() == SETTINGS_WINDOW { hotkeys_suspend(false); }
@@ -2331,6 +2418,77 @@ fn main() {
                     ms(800);
                     println!("[gone] SURVIVED; overlays after: {:?}",
                         h.webview_windows().keys().filter(|l| l.starts_with(OVERLAY_PREFIX)).collect::<Vec<_>>());
+                    h.exit(0);
+                });
+            }
+
+            // The start window closes between "attach the dialog to it" and "the dialog opens". With
+            // BHC_NO_HOLD=1 nothing keeps the window alive, as before the fix. First round: a hold that
+            // is taken and dropped must not keep a closed window either (count windows from outside).
+            if std::env::args().any(|a| a == "--demo-dialog-race") {
+                let h = handle.clone();
+                std::thread::spawn(move || {
+                    let ms = |n| std::thread::sleep(std::time::Duration::from_millis(n));
+                    let on_main = |f: fn(&tauri::AppHandle)| { let a = h.clone(); let _ = h.run_on_main_thread(move || f(&a)); ms(1500); };
+                    ms(2500);
+                    on_main(|a| { let _ = open_home(a); });
+                    drop(h.get_webview_window(HOME_WINDOW).and_then(|w| DialogParent::new(&w)));
+                    on_main(close_home);
+                    println!("[race] balanced: start window closed");
+                    ms(4000);
+                    on_main(|a| { let _ = open_home(a); });
+                    let w = h.get_webview_window(HOME_WINDOW).expect("start window");
+                    let held = if std::env::var_os("BHC_NO_HOLD").is_some() { None } else { DialogParent::new(&w) };
+                    let d = h.dialog().file().set_title("Race test").set_parent(&w);
+                    drop(w);
+                    on_main(close_home);
+                    println!("[race] window gone: {}, held: {}", h.get_webview_window(HOME_WINDOW).is_none(), held.is_some());
+                    std::thread::spawn(move || { let _ = d.blocking_pick_file(); });
+                    ms(2500);
+                    println!("[race] SURVIVED");
+                    h.exit(0);
+                });
+            }
+
+            // Memory test: open BHC_LEAK_N editors on a non-blank 1920x1050 frame, optionally copy each
+            // one (BHC_LEAK_COPY), close them through the PAGE's own command, repeat BHC_LEAK_ROUNDS
+            // times, then hold so the harness can measure the footprint and count surviving NSWindows.
+            if std::env::args().any(|a| a == "--demo-editor-leak") {
+                let (h, st) = (handle.clone(), state.clone());
+                std::thread::spawn(move || {
+                    let ms = |n| std::thread::sleep(std::time::Duration::from_millis(n));
+                    let env = |k: &str, d: u64| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+                    let (n, rounds, copy) = (env("BHC_LEAK_N", 5), env("BHC_LEAK_ROUNDS", 2), env("BHC_LEAK_COPY", 1) == 1);
+                    let mut base = Frame::transparent(1920, 1050, bhcapture_core::geom::Scale::new(1.0).unwrap()).unwrap();
+                    for y in 0..1050 { for x in 0..1920 { base.set_pixel(x, y, [(x / 8) as u8, (y / 8) as u8, 90, 255]); } }
+                    ms(3000);
+                    println!("[leak] PHASE start");
+                    ms(1500);
+                    for r in 1..=rounds {
+                        let mut labels = Vec::new();
+                        for _ in 0..n {
+                            match open_editor(&h, &st, base.clone(), None) { Ok(l) => labels.push(l), Err(e) => println!("[leak] open failed {e}") }
+                            ms(250);
+                        }
+                        ms(1500);
+                        if copy {
+                            for l in &labels { let _ = h.emit_to(l.as_str(), "editor-menu", "copy".to_string()); ms(400); }
+                            ms(1500);
+                        }
+                        println!("[leak] PHASE open{r} ({} editors)", labels.len());
+                        ms(2000);
+                        for l in &labels {
+                            if let Some(w) = h.get_webview_window(l) { let _ = w.eval("window.__TAURI_INTERNALS__.invoke('editor_close')"); }
+                            ms(150);
+                        }
+                        ms(3000);
+                        println!("[leak] PHASE closed{r} (tauri windows left: {}, captures held: {})",
+                            h.webview_windows().keys().filter(|k| k.starts_with(EDITOR_PREFIX)).count(),
+                            st.editors.lock().unwrap().len());
+                        ms(2000);
+                    }
+                    println!("[leak] PHASE done");
+                    ms(env("BHC_LEAK_HOLD", 30) * 1000);
                     h.exit(0);
                 });
             }

@@ -82,6 +82,42 @@ pub mod platform {
         { let _ = handle; }
     }
 
+    /// Run `f` so that whatever the system's libraries leave behind is freed when it returns. On macOS
+    /// those leftovers wait in the thread's autorelease pool, and a worker thread that lives as long
+    /// as the app never empties its own: every Copy kept two full-size pictures (1.1.7: 549 MB after
+    /// two days). Wrap any call into an Apple framework made from an async command. Elsewhere plain `f()`.
+    pub fn with_pool<R>(f: impl FnOnce() -> R) -> R {
+        #[cfg(target_os = "macos")]
+        { crate::macos::with_pool(f) }
+        #[cfg(not(target_os = "macos"))]
+        { f() }
+    }
+
+    /// Keep a window's native object alive, and with it its address, until [`unhold_window`]. On
+    /// macOS Tauri knows a window by that address: once closed windows are really freed, a window
+    /// built straight after can get the same address and be closed in the old one's place
+    /// (tauri-apps/tauri#16717). Elsewhere nothing to hold.
+    ///
+    /// # Safety
+    /// `handle` is the live native window; main thread. Pair each call with one `unhold_window`.
+    pub unsafe fn hold_window(handle: *mut std::ffi::c_void) {
+        #[cfg(target_os = "macos")]
+        { unsafe { crate::macos::retain_object(handle); } }
+        #[cfg(not(target_os = "macos"))]
+        { let _ = handle; }
+    }
+
+    /// Undo one [`hold_window`].
+    ///
+    /// # Safety
+    /// `handle` came from a matching `hold_window`; main thread; do not use it afterwards.
+    pub unsafe fn unhold_window(handle: *mut std::ffi::c_void) {
+        #[cfg(target_os = "macos")]
+        { unsafe { crate::macos::release_object(handle); } }
+        #[cfg(not(target_os = "macos"))]
+        { let _ = handle; }
+    }
+
     /// Let a tool window be IN recordings (the click-highlight layer) or keep it out. Only Windows
     /// needs this per window; macOS includes it through the recorder's filter instead.
     ///

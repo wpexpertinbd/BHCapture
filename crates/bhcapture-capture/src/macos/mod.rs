@@ -85,6 +85,33 @@ extern "C" {
 /// `ptr` must be a live `NSWindow*`, and this must run on the main thread.
 pub unsafe fn restore_window_class(ptr: *mut c_void) -> i32 { bhc_restore_window_class(ptr) }
 
+#[link(name = "objc")]
+extern "C" {
+    fn objc_autoreleasePoolPush() -> *mut c_void;
+    fn objc_autoreleasePoolPop(pool: *mut c_void);
+    fn objc_retain(obj: *mut c_void) -> *mut c_void;
+    fn objc_release(obj: *mut c_void);
+}
+
+/// Run `f` inside its own autorelease pool, emptied when it returns (or panics).
+/// See `platform::with_pool`.
+pub fn with_pool<R>(f: impl FnOnce() -> R) -> R {
+    struct Pool(*mut c_void);
+    impl Drop for Pool {
+        fn drop(&mut self) { unsafe { objc_autoreleasePoolPop(self.0) } }
+    }
+    let _pool = Pool(unsafe { objc_autoreleasePoolPush() });
+    f()
+}
+
+/// # Safety
+/// `ptr` is a live Objective-C object.
+pub unsafe fn retain_object(ptr: *mut c_void) { objc_retain(ptr); }
+
+/// # Safety
+/// `ptr` was retained with `retain_object` and is released once per retain.
+pub unsafe fn release_object(ptr: *mut c_void) { objc_release(ptr) }
+
 /// Print every Objective-C exception (name, reason, stack) to stderr just before it is thrown.
 /// Rust aborts on a foreign exception without saying what it was, so this is the only way to see
 /// one. Diagnostic use (test builds); harmless anywhere.

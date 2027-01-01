@@ -25,7 +25,7 @@ use tauri::{Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
 use tauri_plugin_dialog::DialogExt;
 
 use crate::{broadcast, default_capture_dir, hide_overlays, local_stamp, release_frozen, sync_dock,
-            AppState, CommitError, MainThreadOnly, OVERLAY_PREFIX, PERMISSION_MESSAGE};
+            AppState, CommitError, DialogParent, MainThreadOnly, OVERLAY_PREFIX, PERMISSION_MESSAGE};
 
 pub(crate) const HUD: &str = "recorder";
 pub(crate) const VIDEO_PREFIX: &str = "video-";
@@ -788,12 +788,13 @@ pub(crate) async fn video_save(app: tauri::AppHandle, window: tauri::WebviewWind
         .unwrap_or_else(|| pattern.render(local_stamp(), &Fields::default()));
 
     let dest = if save_as || ask {
-        let d = app.dialog().file()
+        let mut d = app.dialog().file()
             .set_title("Save recording")
             .set_directory(&out_dir)
             .set_file_name(format!("{stem}.mp4"))
-            .add_filter("MPEG-4 Video", &["mp4"])
-            .set_parent(&window);
+            .add_filter("MPEG-4 Video", &["mp4"]);
+        let parent = DialogParent::new(&window);
+        if let Some(p) = &parent { d = d.set_parent(p.window()); }
         match d.blocking_save_file().map(|p| p.into_path()) {
             Some(Ok(mut p)) => {
                 if p.extension().map_or(true, |e| !e.eq_ignore_ascii_case("mp4")) {
@@ -837,13 +838,16 @@ pub(crate) async fn video_export(app: tauri::AppHandle, window: tauri::WebviewWi
     };
     let out_dir = state.settings.lock().unwrap().get().output_dir.clone().unwrap_or_else(default_capture_dir);
     let stem = src.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "BHCapture".into());
-    let mut dest = match app.dialog().file()
+    let mut d = app.dialog().file()
         .set_title("Export recording")
         .set_directory(&out_dir)
         .set_file_name(format!("{stem}.{ext}"))
-        .add_filter(label, &[ext])
-        .set_parent(&window)
-        .blocking_save_file().map(|p| p.into_path()) {
+        .add_filter(label, &[ext]);
+    let parent = DialogParent::new(&window);
+    if let Some(p) = &parent { d = d.set_parent(p.window()); }
+    let picked = d.blocking_save_file().map(|p| p.into_path());
+    drop(parent);
+    let mut dest = match picked {
         Some(Ok(p)) => p,
         Some(Err(e)) => return Err(CommitError::Failed(e.to_string())),
         None => return Err(CommitError::Cancelled("Export cancelled.".into())),
@@ -924,7 +928,7 @@ pub(crate) fn video_close(window: tauri::WebviewWindow) -> Result<(), String> {
         // Only ever delete inside our own working folder.
         if d.file.parent() == Some(recordings_dir().as_path()) { let _ = std::fs::remove_file(&d.file); }
     }
-    window.destroy().map_err(|e| e.to_string())
+    crate::destroy_window(&window).map_err(|e| e.to_string())
 }
 
 /// Recordings left in the working folder by a crash or a quit (never saved, never discarded):
